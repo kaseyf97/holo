@@ -1,0 +1,1099 @@
+"""
+pokequant/scraper.py
+---------------------
+Live Data Scraper — PriceCharting.com + pokemontcg.io
+
+Fetches real sold-listing data for raw (ungraded) Pokémon cards.
+All results are cached in a local SQLite database for 24 hours so
+repeated calls are instant and don't hammer the source sites.
+
+Usage:
+  python pokequant/scraper.py --card "Charizard V" --days 30
+  python pokequant/scraper.py --card "Umbreon VMAX" --days 14 --no-cache
+  python pokequant/scraper.py --card "Pikachu" --source tcgapi
+
+Output (stdout):
+  JSON array of sale records, OR a single error object:
+    [{"sale_id": "pc_001", "price": 36.50, "date": "2024-02-18",
+      "condition": "NM", "source": "pricecharting", "quantity": 1}, ...]
+    {"error": "No listings found for 'X'", "card": "X", "count": 0}
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import random
+import re
+import sqlite3
+import sys
+import time
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Generator
+
+import requests
+from bs4 import BeautifulSoup
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+_BASE_DIR = Path(__file__).parents[1]
+_CACHE_DB = _BASE_DIR / "data" / "db" / "history.db"
+
+# ---------------------------------------------------------------------------
+# User-Agent rotation pool — 6 real browser fingerprints.
+# Rotated randomly on every HTTP request to reduce detection risk.
+# ---------------------------------------------------------------------------
+_USER_AGENTS: list[str] = [
+    # Chrome 121 / Windows 10
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    # Chrome 121 / macOS
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    # Firefox 122 / Windows
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) "
+    "Gecko/20100101 Firefox/122.0",
+    # Firefox 122 / macOS
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.3; rv:122.0) "
+    "Gecko/20100101 Firefox/122.0",
+    # Safari 17 / macOS
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_3) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+    # Edge 121 / Windows
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0",
+]
+
+# ---------------------------------------------------------------------------
+# Graded card filter — drop any listing whose title/description contains
+# these strings (case-insensitive). We want raw card prices only.
+# ---------------------------------------------------------------------------
+_GRADED_KEYWORDS: frozenset[str] = frozenset(
+    {"PSA", "CGC", "BGS", "SGC", "HGA", "Graded", "graded"}
+)
+
+# ---------------------------------------------------------------------------
+# PriceCharting URL helpers
+# ---------------------------------------------------------------------------
+_PC_BASE = "https://www.pricecharting.com"
+
+# Known set-name → URL slug mappings.  Add entries as needed.
+_SET_SLUGS: dict[str, str] = {
+    "sword & shield base": "sword-shield",
+    "sword and shield base": "sword-shield",
+    "evolving skies": "evolving-skies",
+    "brilliant stars": "brilliant-stars",
+    "lost origin": "lost-origin",
+    "silver tempest": "silver-tempest",
+    "crown zenith": "crown-zenith",
+    "paldea evolved": "paldea-evolved",
+    "obsidian flames": "obsidian-flames",
+    "paradox rift": "paradox-rift",
+    "temporal forces": "temporal-forces",
+    "twilight masquerade": "twilight-masquerade",
+    "stellar crown": "stellar-crown",
+    "surging sparks": "surging-sparks",
+    "prismatic evolutions": "prismatic-evolutions",
+    "151": "scarlet-violet-151",
+    "scarlet & violet base": "scarlet-violet",
+}
+
+logger = logging.getLogger(__name__)
+
+_CACHE_READY: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Cache layer
+# ---------------------------------------------------------------------------
+
+
+def _init_cache_db() -> None:
+    """Create the history.db cache tables if they don't exist. Called once at startup."""
+    global _CACHE_READY
+    if _CACHE_READY:
+        return
+    _CACHE_DB.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(_CACHE_DB) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS scrape_cache (
+                card_slug   TEXT NOT NULL,
+                source      TEXT NOT NULL,
+                fetched_at  TEXT NOT NULL,
+                payload     TEXT NOT NULL,
+                PRIMARY KEY (card_slug, source)
+            )
+        """)
+        # Permanent cache: pokemontcg card_id → TCGPlayer product_id.
+        # No TTL — product IDs don't change.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tcgplayer_product_ids (
+                pokemontcg_id   TEXT PRIMARY KEY,
+                product_id      INTEGER NOT NULL
+            )
+        """)
+        conn.commit()
+    _CACHE_READY = True
+
+
+def _product_id_cache_get(pokemontcg_id: str) -> int | None:
+    """Return a cached TCGPlayer product ID, or None if not stored."""
+    with sqlite3.connect(_CACHE_DB) as conn:
+        row = conn.execute(
+            "SELECT product_id FROM tcgplayer_product_ids WHERE pokemontcg_id = ?",
+            (pokemontcg_id,),
+        ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _product_id_cache_put(pokemontcg_id: str, product_id: int) -> None:
+    """Permanently store a pokemontcg card_id → TCGPlayer product_id mapping."""
+    with sqlite3.connect(_CACHE_DB) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO tcgplayer_product_ids (pokemontcg_id, product_id) VALUES (?, ?)",
+            (pokemontcg_id, product_id),
+        )
+        conn.commit()
+    logger.debug("Cached TCGPlayer product ID %d for '%s'.", product_id, pokemontcg_id)
+
+
+def _cache_get(card_slug: str, source: str) -> list[dict] | None:
+    """Return cached payload if it is < 24 hours old, else None."""
+    with sqlite3.connect(_CACHE_DB) as conn:
+        row = conn.execute(
+            """
+            SELECT payload FROM scrape_cache
+            WHERE card_slug = ? AND source = ?
+              AND fetched_at > datetime('now', '-24 hours')
+            """,
+            (card_slug, source),
+        ).fetchone()
+    if row:
+        logger.info("Cache HIT for '%s' (%s).", card_slug, source)
+        return json.loads(row[0])
+    logger.info("Cache MISS for '%s' (%s) — will fetch live.", card_slug, source)
+    return None
+
+
+def _cache_put(card_slug: str, source: str, payload: list[dict]) -> None:
+    """Write or replace a cache entry."""
+    with sqlite3.connect(_CACHE_DB) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO scrape_cache
+                (card_slug, source, fetched_at, payload)
+            VALUES (?, ?, datetime('now'), ?)
+            """,
+            (card_slug, source, json.dumps(payload)),
+        )
+        conn.commit()
+    logger.debug("Cached %d records for '%s' (%s).", len(payload), card_slug, source)
+
+
+# Initialise the cache database once at import time.
+_init_cache_db()
+
+
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
+
+
+def _get(url: str, timeout: int = 10) -> requests.Response:
+    """HTTP GET with random User-Agent and polite retry (1 retry on 429)."""
+    headers = {
+        "User-Agent": random.choice(_USER_AGENTS),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
+        "DNT": "1",
+    }
+    resp = requests.get(url, headers=headers, timeout=timeout)
+    if resp.status_code == 429:
+        # Back off once on rate-limit.
+        logger.warning("Rate limited by %s — backing off 5s.", url)
+        time.sleep(5)
+        headers["User-Agent"] = random.choice(_USER_AGENTS)  # Rotate UA on retry.
+        resp = requests.get(url, headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Name → slug conversion
+# ---------------------------------------------------------------------------
+
+
+def _card_name_to_slug(name: str) -> str:
+    """Convert a card name to a PriceCharting URL slug.
+
+    Examples:
+      "Charizard V"              → "charizard-v"
+      "Umbreon VMAX (Alt Art)"   → "umbreon-vmax-alt-art"
+      "Pikachu ex"               → "pikachu-ex"
+    """
+    slug = name.lower()
+    slug = re.sub(r"[^a-z0-9\s-]", " ", slug)  # Remove special chars (except hyphens)
+    slug = re.sub(r"\s+", "-", slug.strip())    # Spaces → hyphens
+    slug = re.sub(r"-+", "-", slug)             # Collapse multiple hyphens
+    return slug
+
+
+def _strip_card_number(name: str) -> str:
+    """Remove trailing card number suffixes like '079/073' or '074/073'.
+
+    Examples:
+      "Charizard V 079/073" → "Charizard V"
+      "Umbreon VMAX"        → "Umbreon VMAX"
+    """
+    return re.sub(r"\s+\d{3}/\d{3,4}$", "", name.strip())
+
+
+def _best_card_match(cards: list[dict], card_name: str) -> dict | None:
+    """Return the card from API results that best matches the human name.
+
+    Prefers exact name match; falls back to highest word-overlap score.
+    """
+    if not cards:
+        return None
+    clean = _strip_card_number(card_name).lower()
+    best: dict | None = None
+    best_score = -1
+    for card in cards:
+        api_name = card.get("name", "").lower()
+        if api_name == clean:
+            return card  # Exact match — stop immediately.
+        score = len(set(clean.split()) & set(api_name.split()))
+        if score > best_score:
+            best_score = score
+            best = card
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Graded listing filter
+# ---------------------------------------------------------------------------
+
+
+def _is_graded(title: str) -> bool:
+    """Return True if a listing title indicates a professionally graded card."""
+    title_upper = title.upper()
+    return any(kw.upper() in title_upper for kw in _GRADED_KEYWORDS)
+
+
+def _parse_condition(title: str) -> str:
+    """Extract condition from a listing title string.
+
+    PriceCharting listing titles often include condition in the item name.
+    We do a best-effort parse — unknown defaults to "NM".
+    """
+    t = title.upper()
+    if "MINT" in t or "NM" in t or "NEAR MINT" in t:
+        return "NM"
+    if "LIGHTLY PLAYED" in t or "LP" in t:
+        return "LP"
+    if "MODERATELY PLAYED" in t or "MP" in t:
+        return "MP"
+    if "HEAVILY PLAYED" in t or "HP" in t:
+        return "HP"
+    if "DAMAGED" in t or "DMG" in t:
+        return "DM"
+    return "NM"  # Default assumption for raw listings without explicit condition.
+
+
+# ---------------------------------------------------------------------------
+# PriceCharting scraper
+# ---------------------------------------------------------------------------
+
+
+def _build_pricecharting_url(card_name: str, set_name: str | None = None) -> str:
+    """Construct a PriceCharting completed-auction URL for a card.
+
+    Tries set-specific URL first; falls back to generic search URL.
+    """
+    card_slug = _card_name_to_slug(card_name)
+
+    if set_name:
+        set_key = set_name.lower().strip()
+        set_slug = _SET_SLUGS.get(set_key)
+        if set_slug:
+            # e.g. /game/pokemon-evolving-skies/umbreon-vmax-alt-art#completed-auctions
+            return f"{_PC_BASE}/game/pokemon-{set_slug}/{card_slug}#completed-auctions"
+
+    # Generic fallback — PriceCharting search page.
+    return f"{_PC_BASE}/search-products?q={card_slug.replace('-', '+')}&type=prices"
+
+
+def _resolve_pricecharting_card_url(soup: BeautifulSoup, card_name: str) -> str | None:
+    """From a PriceCharting search results page, find the best-matching card URL.
+
+    PriceCharting search results use full absolute URLs in their product table.
+    Scans anchor tags whose href contains /game/pokemon-, ranks by word overlap
+    (and card number if present), and returns the best match or None.
+    """
+    clean = _strip_card_number(card_name).lower()
+    name_words = set(clean.split())
+
+    # Extract card number (e.g. "079" from "079/073") with leading zeros stripped.
+    number_match = re.search(r"(\d{3})/\d{3}", card_name)
+    card_number = str(int(number_match.group(1))) if number_match else None
+
+    best_url: str | None = None
+    best_score = -1
+
+    for a in soup.find_all("a", href=True):
+        href: str = a["href"]
+        # Accept both absolute and relative product URLs.
+        if "/game/pokemon-" not in href:
+            continue
+        link_text = a.get_text(strip=True).lower()
+        combined = f"{link_text} {href.lower()}"
+        tokens = set(re.split(r"[\s/\-#%]+", combined))
+        score = len(name_words & tokens)
+        # Bonus point if the card number appears in the slug.
+        if card_number and card_number in tokens:
+            score += 2
+        if score > best_score:
+            best_score = score
+            # Normalise to absolute URL.
+            if href.startswith("http"):
+                best_url = href
+            else:
+                best_url = f"{_PC_BASE}{href}"
+
+    return best_url
+
+
+def _scrape_pricecharting(
+    card_name: str,
+    set_name: str | None = None,
+    days: int = 30,
+) -> list[dict[str, Any]]:
+    """Scrape completed sales from PriceCharting.com.
+
+    Targets the `#completed_auctions` table. Filters out graded listings.
+    Returns up to `days` worth of sales as a list of sale dicts.
+
+    Parameters
+    ----------
+    card_name : str
+        Human-readable card name (e.g. "Charizard V").
+    set_name : str or None
+        Optional set to narrow the URL.
+    days : int
+        How many calendar days of history to collect.
+
+    Returns
+    -------
+    list[dict]
+        Sale records, or empty list on scrape failure.
+    """
+    url = _build_pricecharting_url(card_name, set_name)
+    logger.info("Scraping PriceCharting: %s", url)
+
+    try:
+        resp = _get(url)
+    except requests.RequestException as exc:
+        logger.error("PriceCharting request failed: %s", exc)
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # PriceCharting renders completed sales in a table with id="completed_auctions"
+    table = soup.find("table", {"id": "completed_auctions"})
+
+    # If we landed on a search results page (no auction table), try to follow
+    # the best-matching product link to the actual card page.
+    if not table:
+        logger.info("No completed_auctions table at %s — scanning for product links.", url)
+        card_url = _resolve_pricecharting_card_url(soup, card_name)
+        if card_url:
+            logger.info("Following product link: %s", card_url)
+            try:
+                resp = _get(card_url)
+                soup = BeautifulSoup(resp.text, "html.parser")
+                table = soup.find("table", {"id": "completed_auctions"})
+            except requests.RequestException as exc:
+                logger.error("Failed to follow product link %s: %s", card_url, exc)
+
+    if not table:
+        logger.warning("No completed_auctions table found for '%s'.", card_name)
+        return []
+
+    cutoff_date = datetime.utcnow().date() - timedelta(days=days)
+    sales: list[dict[str, Any]] = []
+    counter = 0
+    graded_dropped: int = 0
+
+    for row in table.find_all("tr")[1:]:  # Skip header row.
+        cols = row.find_all("td")
+        if len(cols) < 3:
+            continue
+
+        # --- Extract listing title (column varies by page layout) ---
+        title_tag = row.find("a") or row.find("td", class_="title")
+        title = title_tag.get_text(strip=True) if title_tag else ""
+
+        # Drop graded cards immediately.
+        if _is_graded(title):
+            logger.debug("Dropping graded listing: %s", title[:60])
+            graded_dropped += 1
+            continue
+
+        # --- Extract price ---
+        price_text = ""
+        for col in cols:
+            text = col.get_text(strip=True)
+            # PriceCharting prices look like "$36.50" or "36.50"
+            if re.match(r"^\$?[\d,]+\.\d{2}$", text.replace(",", "")):
+                price_text = text
+                break
+
+        if not price_text:
+            continue
+
+        try:
+            price = float(price_text.replace("$", "").replace(",", ""))
+        except ValueError:
+            continue
+
+        # Skip physically impossible prices.
+        if price < 0.10 or price > 50_000:
+            continue
+
+        # --- Extract sale date ---
+        date_text = ""
+        for col in cols:
+            text = col.get_text(strip=True)
+            # PriceCharting dates look like "Feb 18, 2024" or "2024-02-18"
+            if re.search(r"\d{4}", text) and len(text) < 20:
+                date_text = text
+                break
+
+        try:
+            if re.match(r"\d{4}-\d{2}-\d{2}", date_text):
+                sale_date = datetime.strptime(date_text[:10], "%Y-%m-%d").date()
+            else:
+                # Try "Mon DD, YYYY" format.
+                sale_date = datetime.strptime(date_text, "%b %d, %Y").date()
+        except (ValueError, TypeError):
+            sale_date = datetime.utcnow().date()
+
+        # Filter by date window.
+        if sale_date < cutoff_date:
+            continue
+
+        counter += 1
+        condition = _parse_condition(title)
+
+        # Deterministic sale_id based on price + date + counter.
+        sale_id_src = f"pc_{card_name}_{sale_date}_{price}_{counter}"
+        sale_id = "pc_" + hashlib.md5(sale_id_src.encode()).hexdigest()[:8]
+
+        sales.append(
+            {
+                "sale_id": sale_id,
+                "price": round(price, 2),
+                "date": sale_date.isoformat(),
+                "condition": condition,
+                "source": "pricecharting",
+                "source_url": url,
+                "quantity": 1,
+            }
+        )
+
+    logger.info(
+        "PriceCharting: %d raw rows scanned → %d graded dropped → %d accepted.",
+        counter + graded_dropped,
+        graded_dropped,
+        len(sales),
+    )
+    return sales
+
+
+# ---------------------------------------------------------------------------
+# pokemontcg.io fallback (free, no API key required for card lookup)
+# ---------------------------------------------------------------------------
+
+
+def _fetch_tcgapi(card_name: str, days: int = 30) -> list[dict[str, Any]]:
+    """Fetch market price data from the Pokémon TCG API (pokemontcg.io).
+
+    This is a fallback / supplement — the API returns current TCGPlayer
+    market prices, not individual sale records. We synthesize a small
+    set of pseudo-sale-records from the price bands (low / mid / market)
+    to give the analysis modules something to work with.
+
+    Parameters
+    ----------
+    card_name : str
+        Card name to search.
+    days : int
+        Number of synthetic "days" to spread the price points across
+        (used for date assignment only — the prices are real).
+
+    Returns
+    -------
+    list[dict]
+        Up to 3 synthetic sale records, or empty list on failure.
+    """
+    url = "https://api.pokemontcg.io/v2/cards"
+    # Strip number suffix (e.g. "079/073") — the API searches by name only.
+    search_name = _strip_card_number(card_name)
+    params = {"q": f'name:"{search_name}"', "select": "id,name,tcgplayer,cardmarket"}
+
+    logger.info("Falling back to pokemontcg.io for '%s' (search: '%s').", card_name, search_name)
+
+    try:
+        resp = _get(f"{url}?q=name%3A%22{requests.utils.quote(search_name)}%22&select=id,name,tcgplayer,cardmarket")
+        data = resp.json()
+    except (requests.RequestException, json.JSONDecodeError) as exc:
+        logger.error("pokemontcg.io request failed: %s", exc)
+        return []
+
+    cards = data.get("data", [])
+    if not cards:
+        return []
+
+    # Pick the card whose name best matches — not blindly cards[0].
+    card = _best_card_match(cards, card_name) or cards[0]
+    sales: list[dict[str, Any]] = []
+
+    today = datetime.utcnow().date()
+
+    # Extract price points from TCGPlayer prices.
+    tcg = card.get("tcgplayer", {}).get("prices", {})
+    for variant_name, prices in tcg.items():
+        if not isinstance(prices, dict):
+            continue
+        for price_key, label in [
+            ("market", "NM"),
+            ("mid", "LP"),
+            ("low", "HP"),
+        ]:
+            val = prices.get(price_key)
+            if val and isinstance(val, (int, float)) and val > 0:
+                offset = {"market": 0, "mid": 3, "low": 7}.get(price_key, 0)
+                sale_date = today - timedelta(days=offset)
+                sale_id = f"tcg_{card['id']}_{price_key}"
+                sales.append(
+                    {
+                        "sale_id": sale_id,
+                        "price": round(float(val), 2),
+                        "date": sale_date.isoformat(),
+                        "condition": label,
+                        "source": "pokemontcg.io",
+                        "quantity": 1,
+                    }
+                )
+
+    logger.info("pokemontcg.io: synthesized %d price point(s) for '%s'.", len(sales), card_name)
+    return sales
+
+
+# ---------------------------------------------------------------------------
+# PriceCharting price_data extractor (current market price from card page)
+# ---------------------------------------------------------------------------
+
+
+def _extract_pricecharting_price_data(
+    soup: BeautifulSoup, card_name: str
+) -> list[dict[str, Any]]:
+    """Extract current NM price from the #price_data table on a card page.
+
+    Used as a last resort when completed_auctions is JS-rendered. Returns a
+    single synthetic record tagged 'pricecharting_static' so the analyzer can
+    distinguish it from real sale history.
+    """
+    table = soup.find("table", {"id": "price_data"})
+    if not table:
+        return []
+
+    # #used_price holds the ungraded (NM) market price.
+    cell = table.find("td", {"id": "used_price"})
+    if not cell:
+        return []
+
+    price_span = cell.find("span", class_="js-price")
+    if not price_span:
+        return []
+
+    try:
+        price = float(price_span.get_text(strip=True).replace("$", "").replace(",", ""))
+    except ValueError:
+        return []
+
+    if price <= 0:
+        return []
+
+    today = datetime.utcnow().date()
+    sale_id = "pc_static_" + hashlib.md5(f"{card_name}_{price}".encode()).hexdigest()[:8]
+
+    logger.info("Extracted PriceCharting static price $%.2f for '%s'.", price, card_name)
+    return [
+        {
+            "sale_id": sale_id,
+            "price": round(price, 2),
+            "date": today.isoformat(),
+            "condition": "NM",
+            "source": "pricecharting_static",
+            "source_url": _PC_BASE,  # caller overwrites this with the resolved card URL
+            "quantity": 1,
+        }
+    ]
+
+
+# ---------------------------------------------------------------------------
+# TCGPlayer price history via infinite-api + pokemontcg.io product ID lookup
+# ---------------------------------------------------------------------------
+
+_TCGPLAYER_INFINITE = "https://infinite-api.tcgplayer.com"
+_POKEMONTCG_PRICES  = "https://prices.pokemontcg.io/tcgplayer"
+_POKEMONTCG_API     = "https://api.pokemontcg.io/v2/cards"
+
+
+def _lookup_tcgplayer_product_id(card_name: str) -> int | None:
+    """Resolve a card name to a TCGPlayer product ID via pokemontcg.io.
+
+    Flow:
+      1. Query pokemontcg.io for the card (using name + optional number).
+      2. Follow prices.pokemontcg.io redirect → tcgplayer.com/product/{id}.
+      3. Extract the numeric product ID from the redirect Location header.
+
+    Returns the product ID as int, or None on any failure.
+    """
+    search_name = _strip_card_number(card_name)
+
+    # Build query: name + card number if present.
+    query = f'name:"{search_name}"'
+    number_match = re.search(r"(\d{3})/\d{3}", card_name)
+    if number_match:
+        query += f' number:{int(number_match.group(1))}'
+
+    params = {"q": query, "select": "id,name,number,set,tcgplayer"}
+    logger.info("Querying pokemontcg.io for product ID: %s", query)
+
+    try:
+        resp = _get(f"{_POKEMONTCG_API}?q={requests.utils.quote(query)}&select=id,name,number,set,tcgplayer")
+        cards = resp.json().get("data", [])
+    except (requests.RequestException, json.JSONDecodeError) as exc:
+        logger.error("pokemontcg.io lookup failed: %s", exc)
+        return None
+
+    card = _best_card_match(cards, card_name)
+    if not card:
+        logger.warning("No pokemontcg.io card found for '%s'.", card_name)
+        return None
+
+    card_id = card.get("id", "")
+
+    # Check the permanent SQLite cache before hitting the slow redirect service.
+    cached_pid = _product_id_cache_get(card_id)
+    if cached_pid:
+        logger.info("Product ID cache HIT: %s → %d", card_id, cached_pid)
+        return cached_pid
+
+    tcg_url = card.get("tcgplayer", {}).get("url", "")
+    if not tcg_url:
+        return None
+
+    # prices.pokemontcg.io/tcgplayer/{card-id} → 302 → tcgplayer.com/product/{id}
+    redirect_url = f"{_POKEMONTCG_PRICES}/{card_id}"
+    logger.info("Following TCGPlayer redirect: %s", redirect_url)
+
+    for attempt in range(2):  # one retry on timeout
+        try:
+            r = requests.get(
+                redirect_url,
+                headers={"User-Agent": random.choice(_USER_AGENTS)},
+                timeout=(5, 12),
+                allow_redirects=False,
+            )
+            location = r.headers.get("location", "")
+            break
+        except requests.RequestException as exc:
+            logger.warning("TCGPlayer redirect attempt %d failed: %s", attempt + 1, exc)
+            location = ""
+
+    # Extract numeric product ID from "...product/223078" or "...u=https://tcgplayer.com/product/223078"
+    match = re.search(r"/product/(\d+)", location)
+    if not match:
+        logger.warning("Could not extract product ID from redirect: %s", location)
+        return None
+
+    product_id = int(match.group(1))
+    logger.info("Resolved TCGPlayer product ID: %d", product_id)
+    _product_id_cache_put(card_id, product_id)   # cache permanently
+    return product_id
+
+
+def _fetch_tcgplayer_history(
+    product_id: int, days: int = 30
+) -> list[dict[str, Any]]:
+    """Fetch daily price history from TCGPlayer's infinite-api.
+
+    Returns one sale record per day that had actual transactions (quantity > 0),
+    using averageSalesPrice as the price. Skips days with zero sales.
+
+    Parameters
+    ----------
+    product_id : int
+        TCGPlayer product ID.
+    days : int
+        Number of days of history to request (maps to range=month/year).
+
+    Returns
+    -------
+    list[dict]
+        Sale records, or empty list on failure.
+    """
+    range_param = "year" if days > 31 else "month"
+    url = f"{_TCGPLAYER_INFINITE}/price/history/{product_id}?range={range_param}"
+    logger.info("Fetching TCGPlayer history: %s", url)
+
+    headers = {
+        "User-Agent": random.choice(_USER_AGENTS),
+        "Accept": "application/json",
+        "Referer": "https://www.tcgplayer.com/",
+    }
+
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+    except (requests.RequestException, json.JSONDecodeError) as exc:
+        logger.error("TCGPlayer history request failed: %s", exc)
+        return []
+
+    cutoff = datetime.utcnow().date() - timedelta(days=days)
+    sales: list[dict[str, Any]] = []
+    counter = 0
+
+    for entry in data.get("result", []):
+        try:
+            sale_date = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+        except (ValueError, KeyError):
+            continue
+
+        if sale_date < cutoff:
+            continue
+
+        for variant in entry.get("variants", []):
+            qty = int(variant.get("quantity", 0))
+            if qty == 0:
+                continue
+            try:
+                price = float(variant.get("averageSalesPrice", 0))
+            except (ValueError, TypeError):
+                continue
+            if price <= 0:
+                continue
+
+            counter += 1
+            sale_id = "tcp_" + hashlib.md5(
+                f"{product_id}_{sale_date}_{variant.get('variant','')}_{counter}".encode()
+            ).hexdigest()[:8]
+
+            sales.append({
+                "sale_id": sale_id,
+                "price": round(price, 2),
+                "date": sale_date.isoformat(),
+                "condition": "NM",  # TCGPlayer averages mix conditions; tag as NM
+                "source": "tcgplayer",
+                "source_url": f"https://www.tcgplayer.com/product/{product_id}",
+                "quantity": qty,
+            })
+
+    logger.info("TCGPlayer: %d sale-day records accepted for product %d.", len(sales), product_id)
+    return sales
+
+
+# ---------------------------------------------------------------------------
+# eBay completed sales scraper
+# ---------------------------------------------------------------------------
+
+_EBAY_DATE_FORMATS = ["%b %d, %Y", "%d %b %Y", "%Y-%m-%d"]
+
+
+def _scrape_ebay(card_name: str, days: int = 30) -> list[dict[str, Any]]:
+    """Scrape eBay completed/sold listings for a Pokémon card.
+
+    Uses the public eBay search with LH_Complete=1&LH_Sold=1 to get real
+    individual sale records with prices and dates.
+
+    Parameters
+    ----------
+    card_name : str
+        Card name to search (set numbers like "079/073" are kept to improve
+        precision).
+    days : int
+        Only include sales within this many calendar days.
+
+    Returns
+    -------
+    list[dict]
+        Sale records, or empty list on failure.
+    """
+    # Build a tight search query: card name + "pokemon" to avoid non-TCG hits.
+    query = f"{card_name} pokemon"
+    encoded = requests.utils.quote(query)
+    url = (
+        f"https://www.ebay.com/sch/i.html"
+        f"?_nkw={encoded}&LH_Complete=1&LH_Sold=1&_sop=13"
+    )
+
+    logger.info("Scraping eBay completed sales: %s", url)
+
+    try:
+        resp = _get(url)
+    except requests.RequestException as exc:
+        logger.error("eBay request failed: %s", exc)
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    cutoff_date = datetime.utcnow().date() - timedelta(days=days)
+    sales: list[dict[str, Any]] = []
+    graded_dropped = 0
+    counter = 0
+
+    for item in soup.find_all("li", class_="s-card"):
+        # Title comes from the listing image alt text or anchor text.
+        img = item.find("img")
+        title = img["alt"].strip() if img and img.get("alt") else ""
+
+        # Skip ads (eBay injects "Shop on eBay" promoted items).
+        if not title or title.lower().startswith("shop on ebay"):
+            continue
+
+        # Drop graded cards.
+        if _is_graded(title):
+            graded_dropped += 1
+            continue
+
+        # --- Price ---
+        price_text = ""
+        for span in item.find_all("span"):
+            text = span.get_text(strip=True)
+            if re.match(r"^\$[\d,]+\.\d{2}$", text):
+                price_text = text
+                break
+
+        if not price_text:
+            continue
+
+        try:
+            price = float(price_text.replace("$", "").replace(",", ""))
+        except ValueError:
+            continue
+
+        if price < 0.10 or price > 50_000:
+            continue
+
+        # --- Sold date ---
+        sold_span = item.find("span", class_="su-styled-text")
+        date_text = sold_span.get_text(strip=True) if sold_span else ""
+        # Format: "Sold  Apr 8, 2026" → strip prefix.
+        date_text = re.sub(r"^[Ss]old\s+", "", date_text).strip()
+
+        sale_date: date
+        parsed = False
+        for fmt in _EBAY_DATE_FORMATS:
+            try:
+                sale_date = datetime.strptime(date_text, fmt).date()
+                parsed = True
+                break
+            except ValueError:
+                continue
+        if not parsed:
+            sale_date = datetime.utcnow().date()
+
+        if sale_date < cutoff_date:
+            continue
+
+        counter += 1
+        condition = _parse_condition(title)
+        sale_id_src = f"ebay_{card_name}_{sale_date}_{price}_{counter}"
+        sale_id = "eb_" + hashlib.md5(sale_id_src.encode()).hexdigest()[:8]
+
+        sales.append(
+            {
+                "sale_id": sale_id,
+                "price": round(price, 2),
+                "date": sale_date.isoformat(),
+                "condition": condition,
+                "source": "ebay",
+                "source_url": url,
+                "quantity": 1,
+            }
+        )
+
+    logger.info(
+        "eBay: %d items scanned → %d graded dropped → %d accepted.",
+        counter + graded_dropped,
+        graded_dropped,
+        len(sales),
+    )
+    return sales
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def fetch_sales(
+    card_name: str,
+    set_name: str | None = None,
+    days: int = 30,
+    source: str = "pricecharting",
+    use_cache: bool = True,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Fetch sold listings for a card, with SQLite caching.
+
+    Parameters
+    ----------
+    card_name : str
+        Card name as it appears on PriceCharting (e.g. "Charizard V").
+    set_name : str or None
+        Optional set name to narrow the PriceCharting URL.
+    days : int
+        How many days of sales history to retrieve.
+    source : str
+        "pricecharting" (default) or "tcgapi".
+    use_cache : bool
+        Set False to force a live fetch and overwrite the cache.
+
+    Returns
+    -------
+    list[dict]
+        Sale records on success.
+    dict
+        Error object: {"error": "...", "card": "...", "count": 0}
+    """
+    card_slug = _card_name_to_slug(card_name)
+
+    # --- Cache check ---
+    if use_cache:
+        cached = _cache_get(card_slug, source)
+        if cached is not None:
+            return cached
+
+    # --- Live fetch ---
+    if source == "tcgapi":
+        sales = _fetch_tcgapi(card_name, days=days)
+    else:
+        # 1. Try PriceCharting completed auctions (best: real historical sales).
+        sales = _scrape_pricecharting(card_name, set_name=set_name, days=days)
+
+        if not sales:
+            # 2. Try TCGPlayer + eBay simultaneously and combine both.
+            #    Both are real sold-listing sources; more data = better signal.
+            logger.info("PriceCharting returned 0 results — trying TCGPlayer + eBay.")
+            product_id = _lookup_tcgplayer_product_id(card_name)
+            tcgplayer_sales = _fetch_tcgplayer_history(product_id, days=days) if product_id else []
+            ebay_sales = _scrape_ebay(card_name, days=days)
+            sales = tcgplayer_sales + ebay_sales
+            if sales:
+                logger.info(
+                    "Multi-source: %d TCGPlayer + %d eBay = %d total records.",
+                    len(tcgplayer_sales), len(ebay_sales), len(sales),
+                )
+
+        # 3. Try PriceCharting static price_data (single current-price snapshot).
+        if not sales:
+            logger.info("All live sources failed — trying PriceCharting static price.")
+            pc_url = _build_pricecharting_url(card_name, set_name)
+            resolved_card_url = pc_url
+            try:
+                resp = _get(pc_url)
+                static_soup = BeautifulSoup(resp.text, "html.parser")
+                if not static_soup.find("table", {"id": "price_data"}):
+                    card_url = _resolve_pricecharting_card_url(static_soup, card_name)
+                    if card_url:
+                        resolved_card_url = card_url
+                        resp = _get(card_url)
+                        static_soup = BeautifulSoup(resp.text, "html.parser")
+                static_records = _extract_pricecharting_price_data(static_soup, card_name)
+                # Patch source_url to the resolved card page.
+                for r in static_records:
+                    r["source_url"] = resolved_card_url
+                sales = static_records
+            except requests.RequestException:
+                pass
+
+        # 4. Last resort: pokemontcg.io synthetic price points.
+        if not sales:
+            logger.info("All primary sources failed — falling back to pokemontcg.io.")
+            sales = _fetch_tcgapi(card_name, days=days)
+
+    # --- Handle empty result ---
+    if not sales:
+        return {
+            "error": f"No listings found for '{card_name}'",
+            "card": card_name,
+            "count": 0,
+        }
+
+    # --- Save to cache ---
+    _cache_put(card_slug, source, sales)
+
+    return sales
+
+
+def cache_get(card_slug: str, source: str) -> list[dict] | None:
+    """Public interface to the SQLite cache. Returns payload or None on miss."""
+    return _cache_get(card_slug, source)
+
+
+def cache_put(card_slug: str, source: str, payload: list[dict]) -> None:
+    """Public interface to write to the SQLite cache."""
+    _cache_put(card_slug, source, payload)
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.WARNING,  # Quiet by default; -v enables DEBUG
+        format="%(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+    parser = argparse.ArgumentParser(
+        description="Fetch Pokémon card sold listings → compact JSON stdout"
+    )
+    parser.add_argument("--card", required=True, help='Card name, e.g. "Charizard V"')
+    parser.add_argument("--set", dest="set_name", default=None,
+                        help='Optional set name, e.g. "Sword & Shield Base"')
+    parser.add_argument("--days", type=int, default=30,
+                        help="Days of sales history (default: 30)")
+    parser.add_argument("--source", choices=["pricecharting", "tcgapi"],
+                        default="pricecharting",
+                        help="Data source (default: pricecharting)")
+    parser.add_argument("--no-cache", dest="no_cache", action="store_true",
+                        help="Bypass cache and force a live fetch")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="Enable debug logging to stderr")
+    args = parser.parse_args()
+
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    result = fetch_sales(
+        card_name=args.card,
+        set_name=args.set_name,
+        days=args.days,
+        source=args.source,
+        use_cache=not args.no_cache,
+    )
+
+    # Always output to stdout — Claude reads this.
+    print(json.dumps(result, separators=(",", ":")))
